@@ -39,6 +39,8 @@ button:focus-visible{outline:3px solid #4af}
 #go{background:#d00;font-weight:700;min-width:96px}
 #go.on{background:#fff;color:#000}
 #done{position:fixed;inset:auto 0 0;padding:16px 16px calc(env(safe-area-inset-bottom) + 16px);background:#111;display:flex;gap:8px;flex-wrap:wrap;justify-content:center;border-top:1px solid #333}
+#camsel{font:inherit;font-size:14px;color:#fff;background:#222;border:0;border-radius:12px;min-height:44px;padding:0 8px;max-width:11em}
+.textonly #cam{display:none}.textonly #box{height:auto;flex:1}
 #done a{color:#4af;align-self:center}
 </style>
 </head>
@@ -64,6 +66,7 @@ button:focus-visible{outline:3px solid #4af}
     <div class="grp"><button id="fs-" aria-label="Smaller text">A−</button><span id="fsv">size</span><button id="fs+" aria-label="Bigger text">A+</button></div>
     <button id="mir" aria-pressed="false">Mirror</button>
     <button id="top" aria-label="Back to top of script">⤒</button>
+    <select id="camsel" aria-label="Camera"></select>
     <button id="go">● Rec</button>
   </div>
 </div>
@@ -78,8 +81,9 @@ button:focus-visible{outline:3px solid #4af}
 {
 const $ = id => document.getElementById(id);
 const st = JSON.parse(localStorage.getItem('prompter') || '{}');
+let camId = st.camId || ''; // '' = front camera, 'none' = text only, else a deviceId (e.g. iPhone via Continuity Camera)
 let speed = st.speed || 40, fs = st.fs || 44, mirror = !!st.mirror; // speed in px per second
-const store = () => { try { localStorage.setItem('prompter', JSON.stringify({speed, fs, mirror})) } catch {} };
+const store = () => { try { localStorage.setItem('prompter', JSON.stringify({speed, fs, mirror, camId})) } catch {} };
 
 let scripts = [], pos = 0, running = false, last = 0, stream = null, rec = null, chunks = [], blob = null, t0 = 0, timer = 0;
 
@@ -115,13 +119,28 @@ async function openScript(i) {
   $('txt').replaceChildren(...render(scripts[i].text));
   $('list').classList.add('hide'); $('stage').classList.remove('hide');
   pos = 0; apply();
-  if (!stream) {
+  if (!stream) await getCam();
+}
+
+async function getCam() {
+  stream?.getTracks().forEach(t => t.stop()); stream = null;
+  document.body.classList.toggle('textonly', camId === 'none');
+  if (camId !== 'none') {
     try {
-      stream = await navigator.mediaDevices.getUserMedia({
-        video: {facingMode: 'user', width: {ideal: 1920}, height: {ideal: 1080}}, audio: true});
-      $('pv').srcObject = stream;
-    } catch (e) { $('paused').textContent = 'Camera blocked: allow camera + mic for this site'; $('paused').classList.remove('hide') }
+      stream = await navigator.mediaDevices.getUserMedia({audio: true, video: camId
+        ? {deviceId: {exact: camId}, width: {ideal: 3840}, height: {ideal: 2160}}
+        : {facingMode: 'user', width: {ideal: 1920}, height: {ideal: 1080}}});
+      $('pv').srcObject = stream; $('paused').classList.add('hide');
+    } catch (e) {
+      if (camId) { camId = ''; store(); return getCam() } // saved camera gone (iPhone unplugged): fall back to front
+      $('paused').textContent = 'Camera blocked: allow camera + mic for this site'; $('paused').classList.remove('hide');
+    }
   }
+  const cams = (await navigator.mediaDevices?.enumerateDevices?.() || []).filter(d => d.kind === 'videoinput');
+  $('camsel').replaceChildren(new Option('Front camera', ''),
+    ...cams.map((d, i) => new Option(d.label || 'Camera ' + (i + 1), d.deviceId)),
+    new Option('Text only', 'none'));
+  $('camsel').value = camId;
 }
 
 function apply() {
@@ -145,27 +164,35 @@ function tick(now) {
 }
 requestAnimationFrame(tick);
 
-const setRun = on => { running = on; $('paused').classList.toggle('hide', on || !rec) };
+const live = () => $('go').classList.contains('on'); // recording, or scrolling in text-only mode
+const setRun = on => { running = on; $('paused').classList.toggle('hide', on || !live()) };
 
 let lock = null;
 async function start() {
-  if (!stream) return;
+  if (live() || (!stream && camId !== 'none')) return;
+  $('go').classList.add('on'); $('go').textContent = '■ Stop';
   $('count').classList.remove('hide');
   for (let n = 3; n > 0; n--) { $('count').textContent = n; await new Promise(r => setTimeout(r, 1000)) }
   $('count').classList.add('hide');
+  if (!live()) return; // stopped during countdown
+  if (camId !== 'none') {
   const type = ['video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm'].find(t => MediaRecorder.isTypeSupported(t)) || '';
   chunks = [];
-  rec = new MediaRecorder(stream, type ? {mimeType: type, videoBitsPerSecond: 8e6} : {});
+  rec = new MediaRecorder(stream, type ? {mimeType: type, videoBitsPerSecond: camId ? 2e7 : 8e6} : {});
   rec.ondataavailable = e => e.data.size && chunks.push(e.data);
   rec.onstop = finish;
   rec.start(1000); // 1s chunks so a crash mid-take loses at most a second
   t0 = Date.now();
-  $('rec').classList.remove('hide'); $('go').classList.add('on'); $('go').textContent = '■ Stop';
+  $('rec').classList.remove('hide');
+  }
   try { lock = await navigator.wakeLock?.request('screen') } catch {}
   setRun(true);
 }
 
-function stop() { setRun(false); rec.stop(); lock?.release?.(); lock = null }
+function stop() {
+  setRun(false); lock?.release?.(); lock = null;
+  if (rec) rec.stop(); else { $('go').classList.remove('on'); $('go').textContent = '● Rec'; $('paused').classList.add('hide') }
+}
 
 function finish() {
   blob = new Blob(chunks, {type: rec.mimeType || 'video/mp4'});
@@ -177,15 +204,17 @@ function finish() {
   rec = null;
 }
 
-$('go').onclick = () => rec ? stop() : start();
-$('box').onclick = () => { if (rec) setRun(!running) };
+$('go').onclick = () => live() ? stop() : start();
+$('box').onclick = () => { if (live()) setRun(!running) };
+document.onkeydown = e => { if (e.key === ' ' && live()) { e.preventDefault(); setRun(!running) } };
+$('camsel').onchange = () => { camId = $('camsel').value; store(); getCam() };
 $('sp-').onclick = () => { speed = Math.max(5, speed - 5); apply(); store() };
 $('sp+').onclick = () => { speed += 5; apply(); store() };
 $('fs-').onclick = () => { fs = Math.max(20, fs - 4); apply(); store() };
 $('fs+').onclick = () => { fs += 4; apply(); store() };
 $('mir').onclick = () => { mirror = !mirror; apply(); store() };
 $('top').onclick = () => { pos = 0; apply() };
-$('back').onclick = () => { if (rec) return; $('stage').classList.add('hide'); $('list').classList.remove('hide') };
+$('back').onclick = () => { if (live()) return; $('stage').classList.add('hide'); $('list').classList.remove('hide') };
 $('again').onclick = () => { $('done').classList.add('hide'); pos = 0; apply() };
 $('save').onclick = async () => {
   const f = new File([blob], blob.name, {type: blob.type});
